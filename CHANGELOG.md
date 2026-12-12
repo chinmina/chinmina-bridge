@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.16.2](https://github.com/chinmina/chinmina-bridge/compare/v0.16.1...v0.16.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** update dependency go to v1.27.5 ([#455](https://github.com/chinmina/chinmina-bridge/issues/455)) ([b33c58b](https://github.com/chinmina/chinmina-bridge/commit/b33c58bed62c661187a83dd9e8eb16fae9ef9e46))
+* **deps:** update github actions ([#453](https://github.com/chinmina/chinmina-bridge/issues/453)) ([435a685](https://github.com/chinmina/chinmina-bridge/commit/435a685e8250cf990a614959365c85255bae56ab))
+* **deps:** update go dependencies ([#451](https://github.com/chinmina/chinmina-bridge/issues/451)) ([4b384d6](https://github.com/chinmina/chinmina-bridge/commit/4b384d64dfcc7b010edd62076a05e9769053f486))
+* **deps:** update go dependencies ([#457](https://github.com/chinmina/chinmina-bridge/issues/457)) ([3889d7f](https://github.com/chinmina/chinmina-bridge/commit/3889d7f5530e5ec0dd8d43c3fe2fb36793188805))
+* **deps:** update mise packages ([#452](https://github.com/chinmina/chinmina-bridge/issues/452)) ([364f75c](https://github.com/chinmina/chinmina-bridge/commit/364f75c3a83d613fff0c535049686ab327e44d68))
+* **deps:** update module github.com/lestrrat-go/jwx/v3 to v3.5.1 ([#454](https://github.com/chinmina/chinmina-bridge/issues/454)) ([fdbbf4a](https://github.com/chinmina/chinmina-bridge/commit/fdbbf4afd7b007bd54de526cc44b01318fb3e022))
+
 ## [0.16.1](https://github.com/chinmina/chinmina-bridge/compare/v0.16.0...v0.16.1) (2026-11-12)
 
 
