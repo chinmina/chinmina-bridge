@@ -1,23 +1,14 @@
 #!/bin/bash
 #
-# Resolve how traefik reaches the Docker API from inside its container, for the
-# integration docker-compose stack.
+# Resolve the local Docker daemon endpoint for two consumers:
+#   - Default (compose) mode: resolves how traefik reaches the Docker API from
+#     inside its container and writes DOCKER_SOCKET / DOCKER_ENDPOINT to
+#     .docker-endpoint.env for `just docker ...`.
+#   - Host mode (-H): prints the host-side DOCKER_HOST URL to STDOUT when a
+#     non-default context (e.g. OrbStack, Colima) is active or when
+#     /var/run/docker.sock is absent, leaving rootless Docker fallback intact.
 #
-# Usage: resolve-docker-endpoint.sh [ENDPOINT]
-#
-# Writes the resolved values to .docker-endpoint.env in the same directory:
-#
-#   DOCKER_SOCKET=<resolved host socket or /dev/null>
-#   DOCKER_ENDPOINT=<Traefik provider endpoint>
-#
-# How it gets there depends on how the local docker CLI talks to the daemon:
-#
-#   unix://PATH   bind the socket in. Only an admin install puts it at the
-#                 default /var/run/docker.sock; OrbStack, Rancher Desktop and
-#                 colima each use a path under $HOME.
-#   tcp://LOCAL   a port on this host is not reachable as "localhost" from
-#                 inside a container, so dial host.docker.internal instead.
-#   tcp://REMOTE  reachable as-is.
+# Usage: resolve-docker-endpoint.sh [-H] [-h] [ENDPOINT]
 #
 # ENDPOINT overrides discovery, for testing a path the local docker setup does
 # not use: `./resolve-docker-endpoint.sh tcp://localhost:2375`.
@@ -27,19 +18,79 @@ set -euo pipefail
 # Port assumed when a tcp endpoint omits one.
 readonly DEFAULT_DOCKER_PORT=2375
 
+# Default Unix socket path used by standard local Docker installs.
+readonly DEFAULT_DOCKER_SOCKET='/var/run/docker.sock'
+
 # Hostname that resolves to this host from inside a container.
 readonly CONTAINER_HOST_ALIAS='host.docker.internal'
 
 # Generated env file, consumed by `just docker ...`.
 readonly OUTPUT_FILE='.docker-endpoint.env'
 
+# Entry point. Parses options and dispatches to host or compose resolution.
+main() {
+  local mode='compose'
+  local flag
+
+  while getopts 'Hh' flag; do
+    case "${flag}" in
+      H) mode='host' ;;
+      h)
+        usage
+        return 0
+        ;;
+      *)
+        err "Try '$0 -h' for usage."
+        return 1
+        ;;
+    esac
+  done
+  shift "$(( OPTIND - 1 ))"
+
+  if (( $# > 1 )); then
+    err "error: expected at most one ENDPOINT argument"
+    return 1
+  fi
+
+  if [[ "${mode}" == 'host' ]]; then
+    resolve_host_mode "${1:-}"
+  else
+    resolve_compose_mode "${1:-}"
+  fi
+}
+
 # Print a message to STDERR.
 err() {
   echo "$*" >&2
 }
 
-# Echo the docker endpoint URL to use, in the precedence the docker CLI itself
-# applies: an explicit argument, then DOCKER_HOST, then the active context.
+# Print usage instructions to STDOUT.
+usage() {
+  cat <<'EOF'
+Usage: resolve-docker-endpoint.sh [-H] [-h] [ENDPOINT]
+
+Options:
+  -H  Print the host-side DOCKER_HOST URL (for host tools such as
+      testcontainers) instead of writing .docker-endpoint.env.
+  -h  Show this help message and exit.
+EOF
+}
+
+# Echo the active docker context name, or empty if unavailable.
+active_context_name() {
+  command -v docker >/dev/null 2>&1 || return 0
+  docker context show 2>/dev/null || true
+}
+
+# Echo the DockerEndpoint of the active docker context, or empty if unavailable.
+active_context_endpoint() {
+  command -v docker >/dev/null 2>&1 || return 0
+  docker context inspect --format '{{.Endpoints.docker.Host}}' \
+    2>/dev/null || true
+}
+
+# Echo the docker endpoint URL in docker CLI precedence: explicit argument,
+# then DOCKER_HOST, then the active docker context.
 resolve_endpoint() {
   local explicit="${1:-}"
 
@@ -53,8 +104,7 @@ resolve_endpoint() {
     return 0
   fi
 
-  docker context ls --format json |
-    jq -r 'select(.Current == true) | .DockerEndpoint'
+  active_context_endpoint
 }
 
 # Echo the host and port of a URL, space separated, defaulting the port when
@@ -63,7 +113,7 @@ split_hostport() {
   local hostport="${1#*://}" host port
 
   case "${hostport}" in
-    \[*\]*) # bracketed IPv6 literal
+    \[*\]*)
       host="${hostport%%\]*}"
       host="${host#\[}"
       port="${hostport##*\]}"
@@ -98,8 +148,49 @@ EOF
   trap - EXIT
 }
 
-# Entry point. Receives an optional endpoint override as "$1".
-main() {
+# Print the host-side DOCKER_HOST URL when needed by host test runners.
+# Preserves explicit overrides and leaves rootless Linux discovery untouched
+# when the default context points to an absent /var/run/docker.sock.
+resolve_host_mode() {
+  local explicit="${1:-}"
+  local ctx endpoint
+
+  if [[ -n "${explicit}" ]]; then
+    printf '%s\n' "${explicit}"
+    return 0
+  fi
+
+  if [[ -n "${DOCKER_HOST:-}" ]]; then
+    printf '%s\n' "${DOCKER_HOST}"
+    return 0
+  fi
+
+  ctx="$(active_context_name)"
+  if [[ -z "${ctx}" ]]; then
+    return 0
+  fi
+  if [[ "${ctx}" == 'default' && -S "${DEFAULT_DOCKER_SOCKET}" ]]; then
+    return 0
+  fi
+
+  endpoint="$(active_context_endpoint)"
+  case "${endpoint}" in
+    unix://*)
+      if [[ -S "${endpoint#unix://}" ]]; then
+        printf '%s\n' "${endpoint}"
+      fi
+      ;;
+    tcp://*|http://*|https://*)
+      printf '%s\n' "${endpoint}"
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+# Resolve container-accessible Docker settings and write .docker-endpoint.env.
+resolve_compose_mode() {
   local endpoint socket provider host port
 
   endpoint="$(resolve_endpoint "${1:-}")"
@@ -109,18 +200,16 @@ main() {
       err "error: no docker endpoint found: is the docker CLI installed?"
       return 1
       ;;
-
     unix://*)
       # Bound in below, so traefik uses the container's default path.
       socket="${endpoint#unix://}"
-      provider='unix:///var/run/docker.sock'
+      provider="unix://${DEFAULT_DOCKER_SOCKET}"
 
       if [[ ! -S "${socket}" ]]; then
         err "error: '${socket}' is not a socket: is docker running?"
         return 1
       fi
       ;;
-
     tcp://*|http://*|https://*)
       # No socket to bind: /dev/null keeps the compose mount harmless, as
       # traefik never looks at it in this mode.
@@ -132,7 +221,8 @@ main() {
           # The daemon listens on this host, not in the container's netns.
           provider="tcp://${CONTAINER_HOST_ALIAS}:${port}"
           ;;
-        *:*) # bracket IPv6 literals; split_hostport stripped them
+        *:*)
+          # Bracket IPv6 literals; split_hostport stripped them.
           provider="tcp://[${host}]:${port}"
           ;;
         *)
@@ -145,7 +235,6 @@ main() {
           "certificates: docker discovery will likely fail"
       fi
       ;;
-
     *)
       err "error: docker endpoint '${endpoint}' cannot be reached from a" \
         "container: pass a unix socket or a tcp address"
