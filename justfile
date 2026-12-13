@@ -39,9 +39,27 @@ agent: format lint test build
 test *args:
     go test -cover -covermode=atomic ./... {{args}}
 
+# Resolve DOCKER_HOST from the active docker context when unset and a non-default
+# context (e.g. OrbStack, Colima) is active or /var/run/docker.sock is absent.
+_docker_host_prelude := '''
+if [ -z "${DOCKER_HOST:-}" ] && command -v docker >/dev/null 2>&1; then
+    ctx=$(docker context show 2>/dev/null || true)
+    if [ -n "$ctx" ] && { [ "$ctx" != "default" ] || [ ! -S /var/run/docker.sock ]; }; then
+        endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)
+        case "$endpoint" in
+            unix://*) [ -S "${endpoint#unix://}" ] && export DOCKER_HOST="$endpoint" ;;
+            tcp://*|http://*|https://*) export DOCKER_HOST="$endpoint" ;;
+        esac
+    fi
+fi
+'''
+
 # Run integration tests; extra `go test` args are appended after ./...
 [group('test')]
 integration *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_docker_host_prelude}}
     go test -tags=integration -run='^TestIntegration' -cover -covermode=atomic ./... {{args}}
 
 # Run fuzz tests locally (seconds per target, default 30s)
@@ -62,6 +80,9 @@ ci-unit:
 # CI: run integration tests with race detection, coverage output for codecov
 [group('ci')]
 ci-integration:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{_docker_host_prelude}}
     CGO_ENABLED=1 go test -tags=integration -run='^TestIntegration' -race -coverprofile=coverage.out -coverpkg=./... -covermode=atomic ./...
 
 # CI: run fuzz tests (seconds per target, default 10s)
