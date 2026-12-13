@@ -236,8 +236,6 @@ func TestMiddleware_RejectsUntrustedAndMalformedTokens(t *testing.T) {
 	)
 
 	j := jwxtest.NewJWK(t)
-	testServer := jwxtest.SetupJWKSServer(t, j)
-	defer testServer.Close()
 
 	var jkuFetched atomic.Bool
 	attackerRSA, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -246,6 +244,11 @@ func TestMiddleware_RejectsUntrustedAndMalformedTokens(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, attackerPubJWK.Set(jwk.KeyIDKey, "attacker-kid"))
 	require.NoError(t, attackerPubJWK.Set(jwk.AlgorithmKey, jwa.RS256()))
+
+	inlinePubJWK, err := jwk.Import(&attackerRSA.PublicKey)
+	require.NoError(t, err)
+	require.NoError(t, inlinePubJWK.Set(jwk.KeyIDKey, "test-kid"))
+	require.NoError(t, inlinePubJWK.Set(jwk.AlgorithmKey, jwa.RS256()))
 
 	attackerJWKSServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		jkuFetched.Store(true)
@@ -256,8 +259,8 @@ func TestMiddleware_RejectsUntrustedAndMalformedTokens(t *testing.T) {
 	}))
 	defer attackerJWKSServer.Close()
 
-	buildValidToken := func() jwt.Token {
-		tok := makeToken([]string{expectedAudience}, "subject", testServer.URL)
+	buildValidToken := func(issuer string) jwt.Token {
+		tok := makeToken([]string{expectedAudience}, "subject", issuer)
 		claims := custom(expectedOrg, "test-pipeline")
 		require.NoError(t, claims.SetOnToken(tok))
 		return jwxtest.AddTimingClaims(tok)
@@ -268,12 +271,6 @@ func TestMiddleware_RejectsUntrustedAndMalformedTokens(t *testing.T) {
 		require.NoError(t, hdrs.Set(jws.KeyIDKey, kid))
 		return hdrs
 	}
-
-	// Build a legitimately signed RS256 token to use as a base for segment-injection tests
-	// and to extract a valid base64url claims payload.
-	validRS256Token := jwxtest.SignToken(t, j, testServer.URL, buildValidToken())
-	validParts := strings.Split(validRS256Token, ".")
-	require.Len(t, validParts, 3)
 
 	trustedPubDER, err := x509.MarshalPKIXPublicKey(&j.PrivateKey().PublicKey)
 	require.NoError(t, err)
@@ -295,152 +292,181 @@ func TestMiddleware_RejectsUntrustedAndMalformedTokens(t *testing.T) {
 	))
 	zeroEdDSASig := base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
 
+	signParts := func(t *testing.T, issuer string) []string {
+		t.Helper()
+		tok := jwxtest.SignToken(t, j, issuer, buildValidToken(issuer))
+		parts := strings.Split(tok, ".")
+		require.Len(t, parts, 3)
+		return parts
+	}
+
 	testCases := []struct {
-		name  string
-		token func(t *testing.T) string
+		name          string
+		token         func(t *testing.T, issuer string) string
+		wantJWKSFetch bool
 	}{
 		{
 			name: "alg none via WithInsecureNoSignature",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithInsecureNoSignature())
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithInsecureNoSignature())
 				require.NoError(t, err)
 				return string(signed)
 			},
 		},
 		{
 			name: "alg none with trusted kid and empty signature",
-			token: func(t *testing.T) string {
-				return algNoneWithKidHeader + "." + validParts[1] + "."
+			token: func(t *testing.T, issuer string) string {
+				parts := signParts(t, issuer)
+				return algNoneWithKidHeader + "." + parts[1] + "."
 			},
 		},
 		{
 			name: "HS256 algorithm confusion with RSA public key DER bytes",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.HS256(), trustedPubDER, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.HS256(), trustedPubDER, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
 				require.NoError(t, err)
 				return string(signed)
 			},
 		},
 		{
 			name: "HS256 algorithm confusion with RSA public JWK JSON bytes",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.HS256(), trustedPubJWKBytes, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.HS256(), trustedPubJWKBytes, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
 				require.NoError(t, err)
 				return string(signed)
 			},
 		},
 		{
 			name: "HS256 with arbitrary secret bytes",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.HS256(), []byte("attacker-shared-secret"), jws.WithProtectedHeaders(kidHeaders("test-kid"))))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.HS256(), []byte("attacker-shared-secret"), jws.WithProtectedHeaders(kidHeaders("test-kid"))))
 				require.NoError(t, err)
 				return string(signed)
 			},
 		},
 		{
 			name: "ES256 asymmetric algorithm rejected",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.ES256(), ecKey, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.ES256(), ecKey, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
 				require.NoError(t, err)
 				return string(signed)
 			},
 		},
 		{
 			name: "EdDSA asymmetric algorithm rejected",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.EdDSA(), edKey, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.EdDSA(), edKey, jws.WithProtectedHeaders(kidHeaders("test-kid"))))
 				require.NoError(t, err)
 				return string(signed)
 			},
 		},
 		{
 			name: "EdDSA with small-order Ed25519 inline jwk rejected",
-			token: func(t *testing.T) string {
-				return smallOrderEdDSAHeader + "." + validParts[1] + "." + zeroEdDSASig
+			token: func(t *testing.T, issuer string) string {
+				parts := signParts(t, issuer)
+				return smallOrderEdDSAHeader + "." + parts[1] + "." + zeroEdDSASig
 			},
 		},
 		{
-			name: "malformed header segment containing LF",
-			token: func(t *testing.T) string {
-				return validParts[0][:4] + "\n" + validParts[0][4:] + "." + validParts[1] + "." + validParts[2]
+			name: "bearer header containing LF rejected at extraction",
+			token: func(t *testing.T, issuer string) string {
+				parts := signParts(t, issuer)
+				return parts[0][:4] + "\n" + parts[0][4:] + "." + parts[1] + "." + parts[2]
 			},
 		},
 		{
-			name: "malformed payload segment containing CR",
-			token: func(t *testing.T) string {
-				return validParts[0] + "." + validParts[1][:4] + "\r" + validParts[1][4:] + "." + validParts[2]
+			name: "bearer header containing CR rejected at extraction",
+			token: func(t *testing.T, issuer string) string {
+				parts := signParts(t, issuer)
+				return parts[0] + "." + parts[1][:4] + "\r" + parts[1][4:] + "." + parts[2]
 			},
 		},
 		{
-			name: "malformed signature segment containing CRLF",
-			token: func(t *testing.T) string {
-				return validParts[0] + "." + validParts[1] + "." + validParts[2][:4] + "\r\n" + validParts[2][4:]
+			name: "bearer header containing CRLF rejected at extraction",
+			token: func(t *testing.T, issuer string) string {
+				parts := signParts(t, issuer)
+				return parts[0] + "." + parts[1] + "." + parts[2][:4] + "\r\n" + parts[2][4:]
 			},
 		},
 		{
 			name: "untrusted kid signed with untrusted RSA key",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.RS256(), attackerRSA, jws.WithProtectedHeaders(kidHeaders("untrusted-kid"))))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.RS256(), attackerRSA, jws.WithProtectedHeaders(kidHeaders("untrusted-kid"))))
 				require.NoError(t, err)
 				return string(signed)
 			},
+			wantJWKSFetch: true,
 		},
 		{
 			name: "untrusted kid signed with trusted RSA key",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.RS256(), j.PrivateKey(), jws.WithProtectedHeaders(kidHeaders("unknown-kid"))))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.RS256(), j.PrivateKey(), jws.WithProtectedHeaders(kidHeaders("unknown-kid"))))
 				require.NoError(t, err)
 				return string(signed)
 			},
+			wantJWKSFetch: true,
 		},
 		{
 			name: "missing kid signed with untrusted RSA key",
-			token: func(t *testing.T) string {
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.RS256(), attackerRSA))
+			token: func(t *testing.T, issuer string) string {
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.RS256(), attackerRSA))
 				require.NoError(t, err)
 				return string(signed)
 			},
+			wantJWKSFetch: true,
 		},
 		{
 			name: "unknown jku header abuse",
-			token: func(t *testing.T) string {
+			token: func(t *testing.T, issuer string) string {
 				hdrs := kidHeaders("attacker-kid")
 				require.NoError(t, hdrs.Set(jws.JWKSetURLKey, attackerJWKSServer.URL+"/jwks.json"))
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.RS256(), attackerRSA, jws.WithProtectedHeaders(hdrs)))
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.RS256(), attackerRSA, jws.WithProtectedHeaders(hdrs)))
 				require.NoError(t, err)
 				return string(signed)
 			},
+			wantJWKSFetch: true,
 		},
 		{
 			name: "inline jwk header abuse",
-			token: func(t *testing.T) string {
+			token: func(t *testing.T, issuer string) string {
 				hdrs := kidHeaders("test-kid")
-				require.NoError(t, hdrs.Set(jws.JWKKey, attackerPubJWK))
-				signed, err := jwt.Sign(buildValidToken(), jwt.WithKey(jwa.RS256(), attackerRSA, jws.WithProtectedHeaders(hdrs)))
+				require.NoError(t, hdrs.Set(jws.JWKKey, inlinePubJWK))
+				signed, err := jwt.Sign(buildValidToken(issuer), jwt.WithKey(jwa.RS256(), attackerRSA, jws.WithProtectedHeaders(hdrs)))
 				require.NoError(t, err)
 				return string(signed)
 			},
+			wantJWKSFetch: true,
 		},
 	}
-
-	cfg := config.AuthorizationConfig{
-		Audience:                  expectedAudience,
-		IssuerURL:                 testServer.URL,
-		BuildkiteOrganizationSlug: expectedOrg,
-	}
-
-	authMiddleware, err := Middleware(cfg)
-	require.NoError(t, err)
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			testhelpers.SetupLogger(t)
 
+			var jwksRequests atomic.Int32
+			testServer := jwxtest.SetupJWKSServer(t, j)
+			defer testServer.Close()
+
+			baseHandler := testServer.Config.Handler
+			testServer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				jwksRequests.Add(1)
+				baseHandler.ServeHTTP(w, r)
+			})
+
+			cfg := config.AuthorizationConfig{
+				Audience:                  expectedAudience,
+				IssuerURL:                 testServer.URL,
+				BuildkiteOrganizationSlug: expectedOrg,
+			}
+
+			authMiddleware, err := Middleware(cfg)
+			require.NoError(t, err)
+
 			ctx, _ := audit.Context(context.Background())
 			request, err := http.NewRequestWithContext(ctx, http.MethodGet, "", nil)
 			require.NoError(t, err)
 
-			request.Header.Set("Authorization", "Bearer "+tc.token(t))
+			request.Header.Set("Authorization", "Bearer "+tc.token(t, testServer.URL))
 
 			responseRecorder := httptest.NewRecorder()
 			nextCalled := false
@@ -457,18 +483,19 @@ func TestMiddleware_RejectsUntrustedAndMalformedTokens(t *testing.T) {
 			assert.Equal(t, `Bearer realm="api", error="invalid_token", error_description="The access token is invalid"`, responseRecorder.Header().Get("WWW-Authenticate"))
 			assert.JSONEq(t, `{"error":"invalid_token","error_description":"The access token is invalid"}`, responseRecorder.Body.String())
 
+			if tc.wantJWKSFetch {
+				assert.Positive(t, jwksRequests.Load(), "RS256 verification should consult trusted JWKS")
+			} else {
+				assert.Zero(t, jwksRequests.Load(), "token must be rejected before key resolution")
+			}
+
 			auditEntry := audit.Log(ctx)
-			assert.False(t, auditEntry.Authorized)
 			assert.NotEmpty(t, auditEntry.Error)
-			assert.Empty(t, auditEntry.AuthIssuer)
-			assert.Empty(t, auditEntry.AuthSubject)
-			assert.Empty(t, auditEntry.AuthAudience)
-			assert.Zero(t, auditEntry.AuthExpirySecs)
-			assert.Empty(t, auditEntry.OrganizationSlug)
-			assert.Empty(t, auditEntry.PipelineSlug)
-			assert.Empty(t, auditEntry.JobID)
-			assert.Zero(t, auditEntry.BuildNumber)
-			assert.Empty(t, auditEntry.BuildBranch)
+			assert.Equal(t, &audit.Entry{
+				Method: http.MethodGet,
+				Status: http.StatusUnauthorized,
+				Error:  auditEntry.Error,
+			}, auditEntry)
 		})
 	}
 
@@ -494,22 +521,6 @@ func TestMiddleware_RejectsMissingKidWithMultipleJWKSKeys(t *testing.T) {
 	pub2, err := jwk.PublicKeyOf(key2.Key())
 	require.NoError(t, err)
 
-	set := jwk.NewSet()
-	require.NoError(t, set.AddKey(pub1))
-	require.NoError(t, set.AddKey(pub2))
-	staticJWKSBytes, err := json.Marshal(set)
-	require.NoError(t, err)
-
-	cfg := config.AuthorizationConfig{
-		Audience:                  expectedAudience,
-		IssuerURL:                 issuerURL,
-		BuildkiteOrganizationSlug: expectedOrg,
-		ConfigurationStatic:       string(staticJWKSBytes),
-	}
-
-	authMiddleware, err := Middleware(cfg)
-	require.NoError(t, err)
-
 	tok := makeToken([]string{expectedAudience}, "subject", issuerURL)
 	claims := custom(expectedOrg, "test-pipeline")
 	require.NoError(t, claims.SetOnToken(tok))
@@ -519,23 +530,53 @@ func TestMiddleware_RejectsMissingKidWithMultipleJWKSKeys(t *testing.T) {
 	signed, err := jwt.Sign(tok, jwt.WithKey(jwa.RS256(), key1.PrivateKey()))
 	require.NoError(t, err)
 
-	ctx, _ := audit.Context(context.Background())
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "", nil)
-	require.NoError(t, err)
-	request.Header.Set("Authorization", "Bearer "+string(signed))
+	sendToken := func(t *testing.T, staticKeys ...jwk.Key) (int, string, *audit.Entry) {
+		t.Helper()
 
-	responseRecorder := httptest.NewRecorder()
-	handler := alice.New(audit.Middleware(), authMiddleware).Then(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	handler.ServeHTTP(responseRecorder, request)
+		set := jwk.NewSet()
+		for _, k := range staticKeys {
+			require.NoError(t, set.AddKey(k))
+		}
+		staticJWKSBytes, err := json.Marshal(set)
+		require.NoError(t, err)
 
-	assert.Equal(t, http.StatusUnauthorized, responseRecorder.Code)
-	assert.JSONEq(t, `{"error":"invalid_token","error_description":"The access token is invalid"}`, responseRecorder.Body.String())
+		authMiddleware, err := Middleware(config.AuthorizationConfig{
+			Audience:                  expectedAudience,
+			IssuerURL:                 issuerURL,
+			BuildkiteOrganizationSlug: expectedOrg,
+			ConfigurationStatic:       string(staticJWKSBytes),
+		})
+		require.NoError(t, err)
 
-	auditEntry := audit.Log(ctx)
-	assert.False(t, auditEntry.Authorized)
-	assert.NotEmpty(t, auditEntry.Error)
+		ctx, _ := audit.Context(context.Background())
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "", nil)
+		require.NoError(t, err)
+		request.Header.Set("Authorization", "Bearer "+string(signed))
+
+		responseRecorder := httptest.NewRecorder()
+		handler := alice.New(audit.Middleware(), authMiddleware).Then(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		handler.ServeHTTP(responseRecorder, request)
+
+		return responseRecorder.Code, responseRecorder.Body.String(), audit.Log(ctx)
+	}
+
+	// Single-key JWKS accepts the missing-kid token via default key fallback,
+	// isolating multiple-key ambiguity as the reason for rejection below.
+	status, _, singleKeyAudit := sendToken(t, pub1)
+	assert.Equal(t, http.StatusOK, status)
+	assert.True(t, singleKeyAudit.Authorized)
+
+	status, body, multiKeyAudit := sendToken(t, pub1, pub2)
+	assert.Equal(t, http.StatusUnauthorized, status)
+	assert.JSONEq(t, `{"error":"invalid_token","error_description":"The access token is invalid"}`, body)
+	assert.NotEmpty(t, multiKeyAudit.Error)
+	assert.Equal(t, &audit.Entry{
+		Method: http.MethodGet,
+		Status: http.StatusUnauthorized,
+		Error:  multiKeyAudit.Error,
+	}, multiKeyAudit)
 }
 
 func TestAuditClaimsMiddleware_SpanAttributes(t *testing.T) {
