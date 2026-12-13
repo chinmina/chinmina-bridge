@@ -179,10 +179,10 @@ EOF
 
 # Return 0 when ~/.testcontainers.properties defines a non-empty tc.host or
 # docker.host, so host-mode discovery does not override Testcontainers config.
+# Mirrors properties' lexBeforeValue grammar: '=', ':', or whitespace delimiter.
 testcontainers_properties_has_host() {
   local props_file="${HOME:-}/.testcontainers.properties"
-  local pattern='^(tc|docker)\.host[[:space:]]*[=:][[:space:]]*(.+)$'
-  local line
+  local line val
 
   [[ -n "${HOME:-}" && -f "${props_file}" ]] || return 1
 
@@ -191,10 +191,25 @@ testcontainers_properties_has_host() {
     case "${line}" in
       ''|'#'*|'!'*) continue ;;
     esac
-    line="${line%"${line##*[![:space:]]}"}"
-    if [[ "${line}" =~ ${pattern} ]]; then
-      return 0
-    fi
+    case "${line}" in
+      tc.host*|docker.host*)
+        val="${line#tc.host}"
+        if [[ "${val}" == "${line}" ]]; then
+          val="${line#docker.host}"
+        fi
+        case "${val}" in
+          [[:space:]]*|'='*|':'*)
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val#[=:]}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+            if [[ -n "${val}" ]]; then
+              return 0
+            fi
+            ;;
+        esac
+        ;;
+    esac
   done < "${props_file}"
 
   return 1
