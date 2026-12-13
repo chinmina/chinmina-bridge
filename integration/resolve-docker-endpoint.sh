@@ -4,11 +4,13 @@
 #   - Default (compose) mode: resolves how traefik reaches the Docker API from
 #     inside its container and writes DOCKER_SOCKET / DOCKER_ENDPOINT to
 #     .docker-endpoint.env for `just docker ...`.
-#   - Host mode (-H): prints the host-side DOCKER_HOST URL to STDOUT when a
-#     non-default context (e.g. OrbStack, Colima) is active or when
-#     /var/run/docker.sock is absent, leaving rootless Docker fallback intact.
+#   - Host modes (-H / -E): resolves the host-side DOCKER_HOST URL when a
+#     non-default context (e.g. OrbStack, Colima) is active, preserving
+#     explicit DOCKER_HOST, ~/.testcontainers.properties, and rootless fallback.
+#     When a host-side Colima socket is selected, -E also exports
+#     TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock unless set.
 #
-# Usage: resolve-docker-endpoint.sh [-H] [-h] [ENDPOINT]
+# Usage: resolve-docker-endpoint.sh [-H] [-E] [-h] [ENDPOINT | COMMAND...]
 #
 # ENDPOINT overrides discovery, for testing a path the local docker setup does
 # not use: `./resolve-docker-endpoint.sh tcp://localhost:2375`.
@@ -27,14 +29,31 @@ readonly CONTAINER_HOST_ALIAS='host.docker.internal'
 # Generated env file, consumed by `just docker ...`.
 readonly OUTPUT_FILE='.docker-endpoint.env'
 
+# Discovered host-mode environment outputs populated by discover_host_env.
+RESOLVED_DOCKER_HOST=''
+RESOLVED_SOCKET_OVERRIDE=''
+
 # Entry point. Parses options and dispatches to host or compose resolution.
 main() {
   local mode='compose'
   local flag
 
-  while getopts 'Hh' flag; do
+  while getopts 'HEh' flag; do
     case "${flag}" in
-      H) mode='host' ;;
+      H)
+        if [[ "${mode}" != 'compose' && "${mode}" != 'host' ]]; then
+          err "error: -H and -E cannot be used together"
+          return 1
+        fi
+        mode='host'
+        ;;
+      E)
+        if [[ "${mode}" != 'compose' && "${mode}" != 'exec' ]]; then
+          err "error: -H and -E cannot be used together"
+          return 1
+        fi
+        mode='exec'
+        ;;
       h)
         usage
         return 0
@@ -47,16 +66,25 @@ main() {
   done
   shift "$(( OPTIND - 1 ))"
 
-  if (( $# > 1 )); then
-    err "error: expected at most one ENDPOINT argument"
-    return 1
-  fi
-
-  if [[ "${mode}" == 'host' ]]; then
-    resolve_host_mode "${1:-}"
-  else
-    resolve_compose_mode "${1:-}"
-  fi
+  case "${mode}" in
+    host)
+      if (( $# > 1 )); then
+        err "error: expected at most one ENDPOINT argument"
+        return 1
+      fi
+      resolve_host_mode "${1:-}"
+      ;;
+    exec)
+      exec_with_host_env "$@"
+      ;;
+    compose)
+      if (( $# > 1 )); then
+        err "error: expected at most one ENDPOINT argument"
+        return 1
+      fi
+      resolve_compose_mode "${1:-}"
+      ;;
+  esac
 }
 
 # Print a message to STDERR.
@@ -67,11 +95,12 @@ err() {
 # Print usage instructions to STDOUT.
 usage() {
   cat <<'EOF'
-Usage: resolve-docker-endpoint.sh [-H] [-h] [ENDPOINT]
+Usage: resolve-docker-endpoint.sh [-H] [-E] [-h] [ENDPOINT | COMMAND...]
 
 Options:
   -H  Print the host-side DOCKER_HOST URL (for host tools such as
       testcontainers) instead of writing .docker-endpoint.env.
+  -E  Export resolved host-side Docker env vars when needed and exec COMMAND.
   -h  Show this help message and exit.
 EOF
 }
@@ -148,20 +177,72 @@ EOF
   trap - EXIT
 }
 
-# Print the host-side DOCKER_HOST URL when needed by host test runners.
-# Preserves explicit overrides and leaves rootless Linux discovery untouched
-# when the default context points to an absent /var/run/docker.sock.
-resolve_host_mode() {
+# Return 0 when ~/.testcontainers.properties defines a non-empty tc.host or
+# docker.host, so host-mode discovery does not override Testcontainers config.
+testcontainers_properties_has_host() {
+  local props_file="${HOME:-}/.testcontainers.properties"
+  local pattern='^(tc|docker)\.host[[:space:]]*[=:][[:space:]]*(.+)$'
+  local line
+
+  [[ -n "${HOME:-}" && -f "${props_file}" ]] || return 1
+
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "${line}" in
+      ''|'#'*|'!'*) continue ;;
+    esac
+    line="${line%"${line##*[![:space:]]}"}"
+    if [[ "${line}" =~ ${pattern} ]]; then
+      return 0
+    fi
+  done < "${props_file}"
+
+  return 1
+}
+
+# Return 0 when a resolved Unix endpoint is a host-side Colima socket that
+# maps to /var/run/docker.sock inside the Colima VM.
+is_colima_socket() {
+  local ctx="$1" endpoint="$2"
+
+  if [[ "${endpoint}" == "unix://${DEFAULT_DOCKER_SOCKET}" ]]; then
+    return 1
+  fi
+
+  if [[ "${ctx}" == 'colima' || "${ctx}" == colima-* ]]; then
+    return 0
+  fi
+
+  case "${endpoint}" in
+    unix://*/.colima/*/docker.sock|unix://*/.config/colima/*/docker.sock)
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
+# Discover host-mode Docker settings for host tools such as testcontainers.
+# Populates RESOLVED_DOCKER_HOST and RESOLVED_SOCKET_OVERRIDE. Preserves
+# explicit overrides, ~/.testcontainers.properties, and rootless fallback.
+discover_host_env() {
   local explicit="${1:-}"
   local ctx endpoint
 
+  RESOLVED_DOCKER_HOST=''
+  RESOLVED_SOCKET_OVERRIDE=''
+
   if [[ -n "${explicit}" ]]; then
-    printf '%s\n' "${explicit}"
+    RESOLVED_DOCKER_HOST="${explicit}"
     return 0
   fi
 
   if [[ -n "${DOCKER_HOST:-}" ]]; then
-    printf '%s\n' "${DOCKER_HOST}"
+    RESOLVED_DOCKER_HOST="${DOCKER_HOST}"
+    return 0
+  fi
+
+  if testcontainers_properties_has_host; then
     return 0
   fi
 
@@ -177,16 +258,50 @@ resolve_host_mode() {
   case "${endpoint}" in
     unix://*)
       if [[ -S "${endpoint#unix://}" ]]; then
-        printf '%s\n' "${endpoint}"
+        RESOLVED_DOCKER_HOST="${endpoint}"
+        if is_colima_socket "${ctx}" "${endpoint}" && \
+          [[ -z "${TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE+x}" ]]; then
+          RESOLVED_SOCKET_OVERRIDE="${DEFAULT_DOCKER_SOCKET}"
+        fi
       fi
       ;;
     tcp://*|http://*|https://*)
-      printf '%s\n' "${endpoint}"
+      RESOLVED_DOCKER_HOST="${endpoint}"
       ;;
     *)
       return 0
       ;;
   esac
+}
+
+# Print the host-side DOCKER_HOST URL when needed by host test runners.
+resolve_host_mode() {
+  discover_host_env "${1:-}"
+
+  if [[ -n "${RESOLVED_DOCKER_HOST}" ]]; then
+    printf '%s\n' "${RESOLVED_DOCKER_HOST}"
+  fi
+}
+
+# Export resolved host-side Docker env vars when needed and exec COMMAND.
+exec_with_host_env() {
+  if (( $# == 0 )); then
+    err "error: -E requires a command to execute"
+    return 1
+  fi
+
+  discover_host_env ''
+
+  if [[ -n "${RESOLVED_DOCKER_HOST}" && -z "${DOCKER_HOST:-}" ]]; then
+    export DOCKER_HOST="${RESOLVED_DOCKER_HOST}"
+  fi
+
+  if [[ -n "${RESOLVED_SOCKET_OVERRIDE}" && \
+    -z "${TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE+x}" ]]; then
+    export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE="${RESOLVED_SOCKET_OVERRIDE}"
+  fi
+
+  exec "$@"
 }
 
 # Resolve container-accessible Docker settings and write .docker-endpoint.env.
