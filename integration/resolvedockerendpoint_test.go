@@ -17,7 +17,10 @@ func TestResolveDockerEndpoint_HostPropertiesPrecedence(t *testing.T) {
 
 	binDir := t.TempDir()
 	sockPath := shortUnixSocket(t, "ctx", "docker.sock")
-	writeMockDockerCLI(t, binDir, "orbstack", "unix://"+sockPath)
+	writeMockDockerCLI(t, binDir, mockDockerContext{
+		name:     "orbstack",
+		endpoint: "unix://" + sockPath,
+	})
 
 	testCases := []struct {
 		name           string
@@ -52,6 +55,56 @@ func TestResolveDockerEndpoint_HostPropertiesPrecedence(t *testing.T) {
 		{
 			name:           "indented property with space separator overrides context",
 			propertiesBody: "  docker.host tcp://127.0.0.1:2375  \n",
+			wantEndpoint:   "",
+		},
+		{
+			name:           "escaped dot in docker.host overrides context",
+			propertiesBody: "docker\\.host=unix:///custom.sock\n",
+			wantEndpoint:   "",
+		},
+		{
+			name:           "escaped dot in tc.host overrides context",
+			propertiesBody: "tc\\.host: unix:///custom.sock\n",
+			wantEndpoint:   "",
+		},
+		{
+			name:           "unicode escape in docker.host overrides context",
+			propertiesBody: "docker\\u002ehost tcp://127.0.0.1:2375\n",
+			wantEndpoint:   "",
+		},
+		{
+			name:           "escaped delimiter stays part of key and falls through",
+			propertiesBody: "docker\\.host\\=other=tcp://ignored:2375\n",
+			wantEndpoint:   "unix://" + sockPath,
+		},
+		{
+			name:           "escaped newline in key falls through",
+			propertiesBody: "docker\\nhost=tcp://ignored:2375\n",
+			wantEndpoint:   "unix://" + sockPath,
+		},
+		{
+			name:           "last assignment empty clears earlier docker.host",
+			propertiesBody: "docker.host=tcp://old:2375\ndocker.host=\n",
+			wantEndpoint:   "unix://" + sockPath,
+		},
+		{
+			name:           "last assignment non-empty overrides earlier empty",
+			propertiesBody: "docker.host=\ndocker.host=tcp://new:2375\n",
+			wantEndpoint:   "",
+		},
+		{
+			name:           "cleared tc.host still respects non-empty docker.host",
+			propertiesBody: "tc.host=unix:///old.sock\ndocker.host=tcp://kept:2375\ntc.host=\n",
+			wantEndpoint:   "",
+		},
+		{
+			name:           "continuation to blank line leaves docker.host empty",
+			propertiesBody: "docker.host=\\\n   \n",
+			wantEndpoint:   "unix://" + sockPath,
+		},
+		{
+			name:           "continuation to value makes docker.host non-empty",
+			propertiesBody: "docker.host=\\\n  tcp://continued:2375\n",
 			wantEndpoint:   "",
 		},
 		{
@@ -95,64 +148,181 @@ func TestResolveDockerEndpoint_HostAndExecModes(t *testing.T) {
 	orbSock := shortUnixSocket(t, ".orbstack/run", "docker.sock")
 	rootlessSock := shortUnixSocket(t, "rootless", "docker.sock")
 
+	tlsCompleteDir := createTLSStorageDir(t, "ca.pem", "cert.pem", "key.pem")
+	tlsSkipVerifyDir := createTLSStorageDir(t, "cert.pem", "key.pem")
+	tlsCAOnlyDir := createTLSStorageDir(t, "ca.pem")
+	tlsNoFilesDir := createTLSStorageDir(t)
+
 	testCases := []struct {
-		name       string
-		ctx        string
-		endpoint   string
-		extraEnv   map[string]string
-		wantDocker string
-		wantSocket string
+		name         string
+		ctx          mockDockerContext
+		extraEnv     map[string]string
+		wantHostMode string
+		wantDocker   string
+		wantCertPath string
+		wantTLSVer   string
+		wantSocket   string
 	}{
 		{
-			name:       "colima socket sets docker host and socket override",
-			ctx:        "colima",
-			endpoint:   "unix://" + colimaSock,
-			wantDocker: "unix://" + colimaSock,
-			wantSocket: "/var/run/docker.sock",
+			name: "colima socket sets docker host and socket override",
+			ctx: mockDockerContext{
+				name:     "colima",
+				endpoint: "unix://" + colimaSock,
+			},
+			wantHostMode: "unix://" + colimaSock,
+			wantDocker:   "unix://" + colimaSock,
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "/var/run/docker.sock",
 		},
 		{
-			name:       "colima socket preserves existing socket override",
-			ctx:        "colima",
-			endpoint:   "unix://" + colimaSock,
-			extraEnv:   map[string]string{"TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE": "/custom.sock"},
-			wantDocker: "unix://" + colimaSock,
-			wantSocket: "/custom.sock",
+			name: "colima socket preserves existing socket override",
+			ctx: mockDockerContext{
+				name:     "colima",
+				endpoint: "unix://" + colimaSock,
+			},
+			extraEnv:     map[string]string{"TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE": "/custom.sock"},
+			wantHostMode: "unix://" + colimaSock,
+			wantDocker:   "unix://" + colimaSock,
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "/custom.sock",
 		},
 		{
-			name:       "non-colima unix socket leaves socket override unset",
-			ctx:        "orbstack",
-			endpoint:   "unix://" + orbSock,
-			wantDocker: "unix://" + orbSock,
-			wantSocket: "UNSET",
+			name: "non-colima unix socket leaves socket override unset",
+			ctx: mockDockerContext{
+				name:     "orbstack",
+				endpoint: "unix://" + orbSock,
+			},
+			wantHostMode: "unix://" + orbSock,
+			wantDocker:   "unix://" + orbSock,
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
 		},
 		{
-			name:       "rootless unix socket leaves socket override unset",
-			ctx:        "rootless",
-			endpoint:   "unix://" + rootlessSock,
-			wantDocker: "unix://" + rootlessSock,
-			wantSocket: "UNSET",
+			name: "rootless unix socket leaves socket override unset",
+			ctx: mockDockerContext{
+				name:     "rootless",
+				endpoint: "unix://" + rootlessSock,
+			},
+			wantHostMode: "unix://" + rootlessSock,
+			wantDocker:   "unix://" + rootlessSock,
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
 		},
 		{
-			name:       "remote tcp endpoint sets docker host without socket override",
-			ctx:        "remote",
-			endpoint:   "tcp://docker.example.internal:2376",
-			wantDocker: "tcp://docker.example.internal:2376",
-			wantSocket: "UNSET",
+			name: "remote plain tcp endpoint sets docker host without tls vars",
+			ctx: mockDockerContext{
+				name:     "remote",
+				endpoint: "tcp://docker.example.internal:2375",
+			},
+			wantHostMode: "tcp://docker.example.internal:2375",
+			wantDocker:   "tcp://docker.example.internal:2375",
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
 		},
 		{
-			name:       "missing unix socket falls back without setting docker host",
-			ctx:        "missing",
-			endpoint:   "unix:///nonexistent/test/docker.sock",
-			wantDocker: "UNSET",
-			wantSocket: "UNSET",
+			name: "remote mtls context exports DOCKER_CERT_PATH and DOCKER_TLS_VERIFY",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    "tcp://docker.example.internal:2376",
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			wantHostMode: "",
+			wantDocker:   "tcp://docker.example.internal:2376",
+			wantCertPath: filepath.Join(tlsCompleteDir, "docker"),
+			wantTLSVer:   "1",
+			wantSocket:   "UNSET",
 		},
 		{
-			name:       "explicit DOCKER_HOST is preserved untouched",
-			ctx:        "colima",
-			endpoint:   "unix://" + colimaSock,
-			extraEnv:   map[string]string{"DOCKER_HOST": "tcp://explicit.example:2375"},
-			wantDocker: "tcp://explicit.example:2375",
-			wantSocket: "UNSET",
+			name: "remote mtls context preserves existing DOCKER_CERT_PATH and empty DOCKER_TLS_VERIFY",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    "tcp://docker.example.internal:2376",
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			extraEnv: map[string]string{
+				"DOCKER_CERT_PATH":  "/custom/certs",
+				"DOCKER_TLS_VERIFY": "",
+			},
+			wantHostMode: "tcp://docker.example.internal:2376",
+			wantDocker:   "tcp://docker.example.internal:2376",
+			wantCertPath: "/custom/certs",
+			wantTLSVer:   "",
+			wantSocket:   "UNSET",
+		},
+		{
+			name: "remote skip-tls-verify context with client certs exports DOCKER_CERT_PATH only",
+			ctx: mockDockerContext{
+				name:          "remote-skip-tls",
+				endpoint:      "tcp://docker.example.internal:2376",
+				skipTLSVerify: true,
+				tlsMaterial:   "cert.pem,key.pem",
+				tlsPath:       tlsSkipVerifyDir,
+			},
+			wantHostMode: "",
+			wantDocker:   "tcp://docker.example.internal:2376",
+			wantCertPath: filepath.Join(tlsSkipVerifyDir, "docker"),
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
+		},
+		{
+			name: "remote ca-only context without client keypair is not exported",
+			ctx: mockDockerContext{
+				name:        "remote-ca-only",
+				endpoint:    "tcp://docker.example.internal:2376",
+				tlsMaterial: "ca.pem",
+				tlsPath:     tlsCAOnlyDir,
+			},
+			wantHostMode: "",
+			wantDocker:   "UNSET",
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
+		},
+		{
+			name: "remote skip-tls-verify without client certs is not exported",
+			ctx: mockDockerContext{
+				name:          "remote-skip-nocerts",
+				endpoint:      "tcp://docker.example.internal:2376",
+				skipTLSVerify: true,
+				tlsPath:       tlsNoFilesDir,
+			},
+			wantHostMode: "",
+			wantDocker:   "UNSET",
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
+		},
+		{
+			name: "missing unix socket falls back without setting docker host",
+			ctx: mockDockerContext{
+				name:     "missing",
+				endpoint: "unix:///nonexistent/test/docker.sock",
+			},
+			wantHostMode: "",
+			wantDocker:   "UNSET",
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
+		},
+		{
+			name: "explicit DOCKER_HOST is preserved untouched",
+			ctx: mockDockerContext{
+				name:     "colima",
+				endpoint: "unix://" + colimaSock,
+			},
+			extraEnv:     map[string]string{"DOCKER_HOST": "tcp://explicit.example:2375"},
+			wantHostMode: "tcp://explicit.example:2375",
+			wantDocker:   "tcp://explicit.example:2375",
+			wantCertPath: "UNSET",
+			wantTLSVer:   "UNSET",
+			wantSocket:   "UNSET",
 		},
 	}
 
@@ -162,13 +332,40 @@ func TestResolveDockerEndpoint_HostAndExecModes(t *testing.T) {
 
 			homeDir := t.TempDir()
 			binDir := t.TempDir()
-			writeMockDockerCLI(t, binDir, tc.ctx, tc.endpoint)
+			writeMockDockerCLI(t, binDir, tc.ctx)
 
 			env := testScriptEnv(homeDir, binDir, tc.extraEnv)
-			got := runResolver(t, env, "-E", "sh", "-c", `printf '%s|%s' "${DOCKER_HOST-UNSET}" "${TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE-UNSET}"`)
-			assert.Equal(t, tc.wantDocker+"|"+tc.wantSocket, got)
+
+			hostOut := runResolver(t, env, "-H")
+			assert.Equal(t, tc.wantHostMode, strings.TrimSpace(hostOut))
+
+			got := runResolver(t, env, "-E", "sh", "-c",
+				`printf '%s|%s|%s|%s' "${DOCKER_HOST-UNSET}" "${DOCKER_CERT_PATH-UNSET}" "${DOCKER_TLS_VERIFY-UNSET}" "${TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE-UNSET}"`)
+			want := strings.Join([]string{tc.wantDocker, tc.wantCertPath, tc.wantTLSVer, tc.wantSocket}, "|")
+			assert.Equal(t, want, got)
 		})
 	}
+}
+
+type mockDockerContext struct {
+	name          string
+	endpoint      string
+	skipTLSVerify bool
+	tlsMaterial   string
+	tlsPath       string
+}
+
+func createTLSStorageDir(t *testing.T, filenames ...string) string {
+	t.Helper()
+
+	base := t.TempDir()
+	dockerDir := filepath.Join(base, "docker")
+	require.NoError(t, os.MkdirAll(dockerDir, 0o700))
+
+	for _, name := range filenames {
+		require.NoError(t, os.WriteFile(filepath.Join(dockerDir, name), []byte("stub-pem"), 0o600))
+	}
+	return base
 }
 
 func shortUnixSocket(t *testing.T, relDir, name string) string {
@@ -193,12 +390,24 @@ func shortUnixSocket(t *testing.T, relDir, name string) string {
 	return sockPath
 }
 
-func writeMockDockerCLI(t *testing.T, binDir, ctxName, endpoint string) {
+func writeMockDockerCLI(t *testing.T, binDir string, ctx mockDockerContext) {
 	t.Helper()
 
+	skipTLS := "false"
+	if ctx.skipTLSVerify {
+		skipTLS = "true"
+	}
+	tlsInfo := skipTLS + "|" + ctx.tlsMaterial + "|" + ctx.tlsPath
+
 	script := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"context\" ] && [ \"$2\" = \"show\" ]; then printf '%s\\n' '" + ctxName + "'; exit 0; fi\n" +
-		"if [ \"$1\" = \"context\" ] && [ \"$2\" = \"inspect\" ]; then printf '%s\\n' '" + endpoint + "'; exit 0; fi\n" +
+		"if [ \"$1\" = \"context\" ] && [ \"$2\" = \"show\" ]; then printf '%s\\n' '" + ctx.name + "'; exit 0; fi\n" +
+		"if [ \"$1\" = \"context\" ] && [ \"$2\" = \"inspect\" ]; then\n" +
+		"  case \"$*\" in\n" +
+		"    *SkipTLSVerify*) printf '%s\\n' '" + tlsInfo + "' ;;\n" +
+		"    *) printf '%s\\n' '" + ctx.endpoint + "' ;;\n" +
+		"  esac\n" +
+		"  exit 0\n" +
+		"fi\n" +
 		"exit 1\n"
 
 	err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(script), 0o700)

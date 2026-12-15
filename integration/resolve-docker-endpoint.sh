@@ -31,7 +31,11 @@ readonly OUTPUT_FILE='.docker-endpoint.env'
 
 # Discovered host-mode environment outputs populated by discover_host_env.
 RESOLVED_DOCKER_HOST=''
+RESOLVED_DOCKER_CERT_PATH=''
+RESOLVED_DOCKER_TLS_VERIFY=''
 RESOLVED_SOCKET_OVERRIDE=''
+PARSED_PROP_KEY=''
+PARSED_PROP_VAL=''
 
 # Entry point. Parses options and dispatches to host or compose resolution.
 main() {
@@ -118,6 +122,17 @@ active_context_endpoint() {
     2>/dev/null || true
 }
 
+# Echo "SkipTLSVerify|TLSMaterialCommaSep|TLSPath" for active docker context.
+active_context_tls_info() {
+  local fmt
+
+  fmt='{{.Endpoints.docker.SkipTLSVerify}}|'
+  fmt+='{{join .TLSMaterial.docker ","}}|{{.Storage.TLSPath}}'
+
+  command -v docker >/dev/null 2>&1 || return 0
+  docker context inspect --format "${fmt}" 2>/dev/null || true
+}
+
 # Echo the docker endpoint URL in docker CLI precedence: explicit argument,
 # then DOCKER_HOST, then the active docker context.
 resolve_endpoint() {
@@ -177,42 +192,149 @@ EOF
   trap - EXIT
 }
 
-# Return 0 when ~/.testcontainers.properties defines a non-empty tc.host or
-# docker.host, so host-mode discovery does not override Testcontainers config.
-# Mirrors properties' lexBeforeValue grammar: '=', ':', or whitespace delimiter.
+# Return 0 when a properties line ends with an unescaped line-continuation '\'.
+line_has_continuation() {
+  local s="$1" count=0
+  local idx=$(( ${#s} - 1 ))
+
+  while (( idx >= 0 )) && [[ "${s:idx:1}" == "\\" ]]; do
+    (( count++ ))
+    (( idx-- ))
+  done
+
+  (( count % 2 == 1 ))
+}
+
+# Trim leading and trailing whitespace characters matching properties' lexer.
+trim_prop_ws() {
+  local s="$1"
+
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "${s}"
+}
+
+# Parse one properties line into PARSED_PROP_KEY and PARSED_PROP_VAL using
+# magiconair/properties' lexKey + lexBeforeValue rules (including escapes).
+parse_properties_entry() {
+  local line="$1"
+  local len=${#line} i=0 ch esc hex code oct decoded key='' val=''
+
+  while (( i < len )); do
+    ch="${line:i:1}"
+    case "${ch}" in
+      [[:space:]]|':'|'=')
+        break
+        ;;
+      "\\")
+        (( i++ ))
+        if (( i >= len )); then
+          break
+        fi
+        esc="${line:i:1}"
+        case "${esc}" in
+          f) key+=$'\f' ;;
+          n) key+=$'\n' ;;
+          r) key+=$'\r' ;;
+          t) key+=$'\t' ;;
+          u)
+            hex="${line:i+1:4}"
+            if [[ "${hex}" =~ ^[0-9a-fA-F]{4}$ ]]; then
+              code=$(( 16#${hex} ))
+              if (( code > 0 && code < 128 )); then
+                printf -v oct '%03o' "${code}"
+                printf -v decoded '%b' "\\0${oct}"
+                key+="${decoded}"
+              else
+                key+='?'
+              fi
+              (( i += 4 ))
+            else
+              return 1
+            fi
+            ;;
+          *)
+            key+="${esc}"
+            ;;
+        esac
+        ;;
+      *)
+        key+="${ch}"
+        ;;
+    esac
+    (( i++ ))
+  done
+
+  val="${line:i}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val#[=:]}"
+  val="$(trim_prop_ws "${val}")"
+
+  PARSED_PROP_KEY="${key}"
+  PARSED_PROP_VAL="${val}"
+}
+
+# Return 0 when ~/.testcontainers.properties leaves a non-empty tc.host or
+# docker.host effective value (last assignment wins).
 testcontainers_properties_has_host() {
   local props_file="${HOME:-}/.testcontainers.properties"
-  local line val
+  local tc_host='' docker_host='' continuing_key=''
+  local line trimmed
 
   [[ -n "${HOME:-}" && -f "${props_file}" ]] || return 1
 
   while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    case "${line}" in
+    line="${line%$'\r'}"
+    if [[ -n "${continuing_key}" ]]; then
+      trimmed="$(trim_prop_ws "${line}")"
+      if [[ -n "${trimmed}" ]]; then
+        if [[ "${continuing_key}" == 'tc.host' ]]; then
+          tc_host="${trimmed}"
+        else
+          docker_host="${trimmed}"
+        fi
+      fi
+      if ! line_has_continuation "${line}"; then
+        continuing_key=''
+      fi
+      continue
+    fi
+
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    case "${trimmed}" in
       ''|'#'*|'!'*) continue ;;
     esac
-    case "${line}" in
-      tc.host*|docker.host*)
-        val="${line#tc.host}"
-        if [[ "${val}" == "${line}" ]]; then
-          val="${line#docker.host}"
-        fi
-        case "${val}" in
-          [[:space:]]*|'='*|':'*)
-            val="${val#"${val%%[![:space:]]*}"}"
-            val="${val#[=:]}"
-            val="${val#"${val%%[![:space:]]*}"}"
-            val="${val%"${val##*[![:space:]]}"}"
-            if [[ -n "${val}" ]]; then
-              return 0
-            fi
-            ;;
-        esac
-        ;;
-    esac
+
+    if parse_properties_entry "${trimmed}"; then
+      case "${PARSED_PROP_KEY}" in
+        tc.host)
+          if line_has_continuation "${line}"; then
+            tc_host="$(trim_prop_ws "${PARSED_PROP_VAL%\\}")"
+            continuing_key='tc.host'
+          else
+            tc_host="${PARSED_PROP_VAL}"
+          fi
+          ;;
+        docker.host)
+          if line_has_continuation "${line}"; then
+            docker_host="$(trim_prop_ws "${PARSED_PROP_VAL%\\}")"
+            continuing_key='docker.host'
+          else
+            docker_host="${PARSED_PROP_VAL}"
+          fi
+          ;;
+        *)
+          if line_has_continuation "${line}"; then
+            continuing_key='other'
+          fi
+          ;;
+      esac
+    elif line_has_continuation "${line}"; then
+      continuing_key='other'
+    fi
   done < "${props_file}"
 
-  return 1
+  [[ -n "${tc_host}" || -n "${docker_host}" ]]
 }
 
 # Return 0 when a resolved Unix endpoint is a host-side Colima socket that
@@ -237,14 +359,67 @@ is_colima_socket() {
   return 1
 }
 
+# Resolve remote TCP/HTTP(S) context endpoint and required TLS settings.
+# Leaves RESOLVED_DOCKER_HOST empty if TLS settings cannot be provided.
+resolve_remote_context_endpoint() {
+  local endpoint="$1"
+  local tls_info skip_tls tls_files tls_path cert_dir
+
+  tls_info="$(active_context_tls_info)"
+  case "${tls_info}" in
+    true\|*\|*|false\|*\|*) ;;
+    *) return 0 ;;
+  esac
+
+  IFS='|' read -r skip_tls tls_files tls_path <<< "${tls_info}"
+
+  if [[ -z "${tls_files}" && "${skip_tls}" == 'false' ]]; then
+    RESOLVED_DOCKER_HOST="${endpoint}"
+    return 0
+  fi
+
+  if [[ -n "${DOCKER_CERT_PATH:-}" ]]; then
+    RESOLVED_DOCKER_HOST="${endpoint}"
+    return 0
+  fi
+
+  cert_dir="${tls_path}/docker"
+  if [[ -z "${tls_path}" || ! -f "${cert_dir}/cert.pem" || \
+    ! -f "${cert_dir}/key.pem" ]]; then
+    return 0
+  fi
+
+  if [[ "${skip_tls}" == 'true' ]]; then
+    if [[ -n "${DOCKER_TLS_VERIFY:-}" && ! -f "${cert_dir}/ca.pem" ]]; then
+      return 0
+    fi
+    RESOLVED_DOCKER_HOST="${endpoint}"
+    RESOLVED_DOCKER_CERT_PATH="${cert_dir}"
+    return 0
+  fi
+
+  if [[ ! -f "${cert_dir}/ca.pem" ]]; then
+    return 0
+  fi
+
+  RESOLVED_DOCKER_HOST="${endpoint}"
+  RESOLVED_DOCKER_CERT_PATH="${cert_dir}"
+  if [[ -z "${DOCKER_TLS_VERIFY+x}" ]]; then
+    RESOLVED_DOCKER_TLS_VERIFY='1'
+  fi
+}
+
 # Discover host-mode Docker settings for host tools such as testcontainers.
-# Populates RESOLVED_DOCKER_HOST and RESOLVED_SOCKET_OVERRIDE. Preserves
-# explicit overrides, ~/.testcontainers.properties, and rootless fallback.
+# Populates RESOLVED_DOCKER_HOST, RESOLVED_DOCKER_CERT_PATH,
+# RESOLVED_DOCKER_TLS_VERIFY, and RESOLVED_SOCKET_OVERRIDE. Preserves explicit
+# overrides, ~/.testcontainers.properties, and rootless fallback.
 discover_host_env() {
   local explicit="${1:-}"
   local ctx endpoint
 
   RESOLVED_DOCKER_HOST=''
+  RESOLVED_DOCKER_CERT_PATH=''
+  RESOLVED_DOCKER_TLS_VERIFY=''
   RESOLVED_SOCKET_OVERRIDE=''
 
   if [[ -n "${explicit}" ]]; then
@@ -281,7 +456,7 @@ discover_host_env() {
       fi
       ;;
     tcp://*|http://*|https://*)
-      RESOLVED_DOCKER_HOST="${endpoint}"
+      resolve_remote_context_endpoint "${endpoint}"
       ;;
     *)
       return 0
@@ -290,10 +465,12 @@ discover_host_env() {
 }
 
 # Print the host-side DOCKER_HOST URL when needed by host test runners.
+# Suppresses endpoints that require extra TLS variables -H cannot export.
 resolve_host_mode() {
   discover_host_env "${1:-}"
 
-  if [[ -n "${RESOLVED_DOCKER_HOST}" ]]; then
+  if [[ -n "${RESOLVED_DOCKER_HOST}" && -z "${RESOLVED_DOCKER_CERT_PATH}" && \
+    -z "${RESOLVED_DOCKER_TLS_VERIFY}" ]]; then
     printf '%s\n' "${RESOLVED_DOCKER_HOST}"
   fi
 }
@@ -309,6 +486,16 @@ exec_with_host_env() {
 
   if [[ -n "${RESOLVED_DOCKER_HOST}" && -z "${DOCKER_HOST:-}" ]]; then
     export DOCKER_HOST="${RESOLVED_DOCKER_HOST}"
+  fi
+
+  if [[ -n "${RESOLVED_DOCKER_CERT_PATH}" && \
+    -z "${DOCKER_CERT_PATH:-}" ]]; then
+    export DOCKER_CERT_PATH="${RESOLVED_DOCKER_CERT_PATH}"
+  fi
+
+  if [[ -n "${RESOLVED_DOCKER_TLS_VERIFY}" && \
+    -z "${DOCKER_TLS_VERIFY+x}" ]]; then
+    export DOCKER_TLS_VERIFY="${RESOLVED_DOCKER_TLS_VERIFY}"
   fi
 
   if [[ -n "${RESOLVED_SOCKET_OVERRIDE}" && \
