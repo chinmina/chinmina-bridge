@@ -286,13 +286,20 @@ testcontainers_properties_has_host() {
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line%$'\r'}"
     if [[ -n "${continuing_key}" ]]; then
-      trimmed="$(trim_prop_ws "${line}")"
+      if line_has_continuation "${line}"; then
+        trimmed="$(trim_prop_ws "${line%\\}")"
+      else
+        trimmed="$(trim_prop_ws "${line}")"
+      fi
       if [[ -n "${trimmed}" ]]; then
-        if [[ "${continuing_key}" == 'tc.host' ]]; then
-          tc_host="${trimmed}"
-        else
-          docker_host="${trimmed}"
-        fi
+        case "${continuing_key}" in
+          tc.host)
+            tc_host="${trimmed}"
+            ;;
+          docker.host)
+            docker_host="${trimmed}"
+            ;;
+        esac
       fi
       if ! line_has_continuation "${line}"; then
         continuing_key=''
@@ -379,6 +386,9 @@ resolve_remote_context_endpoint() {
   fi
 
   if [[ -n "${DOCKER_CERT_PATH:-}" ]]; then
+    if [[ "${skip_tls}" == 'false' && -z "${DOCKER_TLS_VERIFY+x}" ]]; then
+      RESOLVED_DOCKER_TLS_VERIFY='1'
+    fi
     RESOLVED_DOCKER_HOST="${endpoint}"
     return 0
   fi

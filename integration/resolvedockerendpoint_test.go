@@ -103,6 +103,16 @@ func TestResolveDockerEndpoint_HostPropertiesPrecedence(t *testing.T) {
 			wantEndpoint:   "unix://" + sockPath,
 		},
 		{
+			name:           "multi-line blank continuation on docker.host leaves it empty",
+			propertiesBody: "docker.host=\\\n  \\\n   \n",
+			wantEndpoint:   "unix://" + sockPath,
+		},
+		{
+			name:           "unrelated key continuation does not populate cleared docker.host",
+			propertiesBody: "docker.host=tcp://old:2375\ndocker.host=\nother=value\\\n  continued\n",
+			wantEndpoint:   "unix://" + sockPath,
+		},
+		{
 			name:           "continuation to value makes docker.host non-empty",
 			propertiesBody: "docker.host=\\\n  tcp://continued:2375\n",
 			wantEndpoint:   "",
@@ -254,6 +264,41 @@ func TestResolveDockerEndpoint_HostAndExecModes(t *testing.T) {
 			wantDocker:   "tcp://docker.example.internal:2376",
 			wantCertPath: "/custom/certs",
 			wantTLSVer:   "",
+			wantSocket:   "UNSET",
+		},
+		{
+			name: "remote mtls context with existing DOCKER_CERT_PATH enables DOCKER_TLS_VERIFY when unset",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    "tcp://docker.example.internal:2376",
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			extraEnv: map[string]string{
+				"DOCKER_CERT_PATH": "/custom/certs",
+			},
+			wantHostMode: "",
+			wantDocker:   "tcp://docker.example.internal:2376",
+			wantCertPath: "/custom/certs",
+			wantTLSVer:   "1",
+			wantSocket:   "UNSET",
+		},
+		{
+			name: "remote skip-tls-verify context with existing DOCKER_CERT_PATH leaves DOCKER_TLS_VERIFY unset",
+			ctx: mockDockerContext{
+				name:          "remote-skip-tls",
+				endpoint:      "tcp://docker.example.internal:2376",
+				skipTLSVerify: true,
+				tlsMaterial:   "cert.pem,key.pem",
+				tlsPath:       tlsSkipVerifyDir,
+			},
+			extraEnv: map[string]string{
+				"DOCKER_CERT_PATH": "/custom/certs",
+			},
+			wantHostMode: "tcp://docker.example.internal:2376",
+			wantDocker:   "tcp://docker.example.internal:2376",
+			wantCertPath: "/custom/certs",
+			wantTLSVer:   "UNSET",
 			wantSocket:   "UNSET",
 		},
 		{
