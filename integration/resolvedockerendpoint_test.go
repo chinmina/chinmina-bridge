@@ -1,15 +1,30 @@
 package integration_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"io"
+	"log"
+	"maps"
+	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
 )
 
 func TestResolveDockerEndpoint_HostPropertiesPrecedence(t *testing.T) {
@@ -390,6 +405,276 @@ func TestResolveDockerEndpoint_HostAndExecModes(t *testing.T) {
 			assert.Equal(t, want, got)
 		})
 	}
+}
+
+func TestResolveDockerEndpoint_EffectiveTLSVerification(t *testing.T) {
+	t.Parallel()
+
+	exe, err := os.Executable()
+	require.NoError(t, err)
+
+	trustedCA := generateTestCA(t, "Trusted Test Docker CA")
+	untrustedCA := generateTestCA(t, "Untrusted Test Docker CA")
+
+	trustedServerCert := signTestCert(t, trustedCA, false, []net.IP{net.ParseIP("127.0.0.1")})
+	untrustedServerCert := signTestCert(t, untrustedCA, false, []net.IP{net.ParseIP("127.0.0.1")})
+	clientCertPEM, clientKeyPEM := signTestCertPEM(t, trustedCA, true, nil)
+
+	caPool := x509.NewCertPool()
+	caPool.AddCert(trustedCA.cert)
+
+	trustedSrv := startMockDockerTLSServer(t, trustedServerCert, caPool)
+	untrustedSrv := startMockDockerTLSServer(t, untrustedServerCert, caPool)
+
+	tlsCompleteDir := writePEMStorageDir(t, true, map[string][]byte{
+		"ca.pem":   trustedCA.certPEM,
+		"cert.pem": clientCertPEM,
+		"key.pem":  clientKeyPEM,
+	})
+	tlsSkipVerifyDir := writePEMStorageDir(t, true, map[string][]byte{
+		"cert.pem": clientCertPEM,
+		"key.pem":  clientKeyPEM,
+	})
+	customCertDir := writePEMStorageDir(t, false, map[string][]byte{
+		"ca.pem":   trustedCA.certPEM,
+		"cert.pem": clientCertPEM,
+		"key.pem":  clientKeyPEM,
+	})
+
+	trustedEndpoint := strings.Replace(trustedSrv.URL, "https://", "tcp://", 1)
+	untrustedEndpoint := strings.Replace(untrustedSrv.URL, "https://", "tcp://", 1)
+
+	testCases := []struct {
+		name         string
+		ctx          mockDockerContext
+		extraEnv     map[string]string
+		expectTLSErr bool
+	}{
+		{
+			name: "context mTLS verifies trusted server certificate",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    trustedEndpoint,
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			expectTLSErr: false,
+		},
+		{
+			name: "context mTLS rejects untrusted server certificate",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    untrustedEndpoint,
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			expectTLSErr: true,
+		},
+		{
+			name: "existing DOCKER_CERT_PATH with unset DOCKER_TLS_VERIFY accepts trusted server",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    trustedEndpoint,
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			extraEnv: map[string]string{
+				"DOCKER_CERT_PATH": customCertDir,
+			},
+			expectTLSErr: false,
+		},
+		{
+			name: "existing DOCKER_CERT_PATH with unset DOCKER_TLS_VERIFY rejects untrusted server",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    untrustedEndpoint,
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			extraEnv: map[string]string{
+				"DOCKER_CERT_PATH": customCertDir,
+			},
+			expectTLSErr: true,
+		},
+		{
+			name: "existing DOCKER_CERT_PATH with explicit empty DOCKER_TLS_VERIFY skips verification",
+			ctx: mockDockerContext{
+				name:        "remote-tls",
+				endpoint:    untrustedEndpoint,
+				tlsMaterial: "ca.pem,cert.pem,key.pem",
+				tlsPath:     tlsCompleteDir,
+			},
+			extraEnv: map[string]string{
+				"DOCKER_CERT_PATH":  customCertDir,
+				"DOCKER_TLS_VERIFY": "",
+			},
+			expectTLSErr: false,
+		},
+		{
+			name: "skip-tls-verify context accepts untrusted server while presenting client cert",
+			ctx: mockDockerContext{
+				name:          "remote-skip-tls",
+				endpoint:      untrustedEndpoint,
+				skipTLSVerify: true,
+				tlsMaterial:   "cert.pem,key.pem",
+				tlsPath:       tlsSkipVerifyDir,
+			},
+			expectTLSErr: false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			homeDir := t.TempDir()
+			binDir := t.TempDir()
+			writeMockDockerCLI(t, binDir, tc.ctx)
+
+			extra := make(map[string]string, len(tc.extraEnv)+2)
+			maps.Copy(extra, tc.extraEnv)
+			extra["GO_WANT_DOCKER_TLS_HEALTH"] = "1"
+			if tc.expectTLSErr {
+				extra["GO_EXPECT_TLS_ERR"] = "1"
+			}
+
+			env := testScriptEnv(homeDir, binDir, extra)
+			out := runResolver(t, env, "-E", exe, "-test.run=^TestResolveDockerEndpoint_EffectiveTLSVerificationHelper$")
+			assert.Contains(t, out, "PASS")
+		})
+	}
+}
+
+func TestResolveDockerEndpoint_EffectiveTLSVerificationHelper(t *testing.T) {
+	if os.Getenv("GO_WANT_DOCKER_TLS_HEALTH") != "1" {
+		return
+	}
+
+	provider, err := testcontainers.NewDockerProvider(
+		testcontainers.WithLogger(log.New(io.Discard, "", 0)),
+	)
+	if os.Getenv("GO_EXPECT_TLS_ERR") == "1" {
+		if err == nil {
+			defer func() { _ = provider.Close() }()
+			err = provider.Health(t.Context())
+		}
+		require.Error(t, err)
+		var unknownAuth x509.UnknownAuthorityError
+		assert.ErrorAs(t, err, &unknownAuth)
+		return
+	}
+
+	require.NoError(t, err)
+	defer func() { _ = provider.Close() }()
+	require.NoError(t, provider.Health(t.Context()))
+}
+
+type testCA struct {
+	key     *ecdsa.PrivateKey
+	cert    *x509.Certificate
+	certPEM []byte
+}
+
+func generateTestCA(t *testing.T, cn string) testCA {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: cn},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return testCA{key: key, cert: cert, certPEM: certPEM}
+}
+
+func signTestCertPEM(t *testing.T, ca testCA, isClient bool, ips []net.IP) ([]byte, []byte) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	extUsage := x509.ExtKeyUsageServerAuth
+	if isClient {
+		extUsage = x509.ExtKeyUsageClientAuth
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "test-docker-endpoint"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{extUsage},
+		IPAddresses:  ips,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	require.NoError(t, err)
+
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	require.NoError(t, err)
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
+
+func signTestCert(t *testing.T, ca testCA, isClient bool, ips []net.IP) tls.Certificate {
+	t.Helper()
+
+	certPEM, keyPEM := signTestCertPEM(t, ca, isClient, ips)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	return cert
+}
+
+func startMockDockerTLSServer(t *testing.T, serverCert tls.Certificate, clientCAs *x509.CertPool) *httptest.Server {
+	t.Helper()
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientCAs,
+		MinVersion:   tls.VersionTLS12,
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func writePEMStorageDir(t *testing.T, withDockerSubdir bool, files map[string][]byte) string {
+	t.Helper()
+
+	base := t.TempDir()
+	target := base
+	if withDockerSubdir {
+		target = filepath.Join(base, "docker")
+		require.NoError(t, os.MkdirAll(target, 0o700))
+	}
+
+	for name, content := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(target, name), content, 0o600))
+	}
+	return base
 }
 
 type mockDockerContext struct {
