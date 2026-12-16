@@ -3,6 +3,9 @@ package github
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -11,6 +14,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jws"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -130,6 +135,86 @@ func TestDelegatingSigner_Sign_UnsupportedKeyType(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported key type for RS256")
+}
+
+// Registering delegatingSigner as a custom RS256 jws.Signer2 causes jwx's
+// hasCustomSigVerifier(RS256) to return true, which skips option-time key-type
+// validation in jws.WithKey. Verify that jws.Verify still rejects non-RSA keys
+// during signature verification.
+func TestVerifyRS256_RejectsNonRSAKeys(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	payload := []byte("signed-rs256-payload")
+	signed, err := jws.Sign(payload, jws.WithKey(jwa.RS256(), rsaKey))
+	require.NoError(t, err)
+
+	verified, err := jws.Verify(signed, jws.WithKey(jwa.RS256(), &rsaKey.PublicKey))
+	require.NoError(t, err)
+	assert.Equal(t, payload, verified)
+
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	edJWK, err := jwk.Import(edPub)
+	require.NoError(t, err)
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	kmsKey := kmsSigningKey{
+		client: &mockKMSClient{
+			signFunc: func(context.Context, *kms.SignInput, ...func(*kms.Options)) (*kms.SignOutput, error) {
+				return &kms.SignOutput{}, nil
+			},
+		},
+		arn: "arn:aws:kms:us-east-1:123456789:key/test-key",
+	}
+
+	testCases := []struct {
+		name string
+		key  any
+	}{
+		{
+			name: "kmsSigningKey value",
+			key:  kmsKey,
+		},
+		{
+			name: "kmsSigningKey pointer",
+			key:  &kmsKey,
+		},
+		{
+			name: "string",
+			key:  "not-an-rsa-key",
+		},
+		{
+			name: "byte slice",
+			key:  []byte("symmetric-bytes"),
+		},
+		{
+			name: "Ed25519 public key",
+			key:  edPub,
+		},
+		{
+			name: "Ed25519 private key",
+			key:  edPriv,
+		},
+		{
+			name: "Ed25519 JWK",
+			key:  edJWK,
+		},
+		{
+			name: "ECDSA P-256 public key",
+			key:  &ecKey.PublicKey,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := jws.Verify(signed, jws.WithKey(jwa.RS256(), tc.key))
+			require.Error(t, err)
+		})
+	}
 }
 
 // mockKMSClient is a mock implementation of KMSClient for testing.

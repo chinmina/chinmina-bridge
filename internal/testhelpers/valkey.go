@@ -5,6 +5,7 @@ package testhelpers
 import (
 	"context"
 	"crypto/rand"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,11 +55,17 @@ func RunValkeyContainer(t *testing.T) config.CacheConfig {
 		_ = container.Terminate(ctx)
 	})
 
+	host, err := container.Host(ctx)
+	require.NoError(t, err)
+	if host == "localhost" {
+		// Use 127.0.0.1 explicitly to avoid IPv6 localhost issues.
+		host = "127.0.0.1"
+	}
+
 	port, err := container.MappedPort(ctx, valkeyPort)
 	require.NoError(t, err)
 
-	// Use 127.0.0.1 explicitly to avoid IPv6 issues
-	endpoint := "127.0.0.1:" + port.Port()
+	endpoint := net.JoinHostPort(host, port.Port())
 
 	// Generate a cleartext keyset file for integration test encryption.
 	keysetFile := writeTestKeyset(t)

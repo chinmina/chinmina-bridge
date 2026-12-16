@@ -42,7 +42,7 @@ test *args:
 # Run integration tests; extra `go test` args are appended after ./...
 [group('test')]
 integration *args:
-    go test -tags=integration -run='^TestIntegration' -cover -covermode=atomic ./... {{args}}
+    ./integration/resolve-docker-endpoint.sh -E go test -tags=integration -run='^TestIntegration' -cover -covermode=atomic ./... {{args}}
 
 # Run fuzz tests locally (seconds per target, default 30s)
 [group('test')]
@@ -62,7 +62,7 @@ ci-unit:
 # CI: run integration tests with race detection, coverage output for codecov
 [group('ci')]
 ci-integration:
-    CGO_ENABLED=1 go test -tags=integration -run='^TestIntegration' -race -coverprofile=coverage.out -coverpkg=./... -covermode=atomic ./...
+    CGO_ENABLED=1 ./integration/resolve-docker-endpoint.sh -E go test -tags=integration -run='^TestIntegration' -race -coverprofile=coverage.out -coverpkg=./... -covermode=atomic ./...
 
 # CI: run fuzz tests (seconds per target, default 10s)
 [group('ci')]
