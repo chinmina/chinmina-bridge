@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.16.3](https://github.com/chinmina/chinmina-bridge/compare/v0.16.2...v0.16.3) (2026-12-16)
+
+
+### Bug Fixes
+
+* **deps:** update dependency golangci-lint to v2.16.0 ([#464](https://github.com/chinmina/chinmina-bridge/issues/464)) ([2367a3b](https://github.com/chinmina/chinmina-bridge/commit/2367a3b796b499eecf205220d53c888f0ecb24c8))
+* **deps:** update dependency goreleaser to v2.20.6 ([#465](https://github.com/chinmina/chinmina-bridge/issues/465)) ([ad5584c](https://github.com/chinmina/chinmina-bridge/commit/ad5584cf76a78f075db2620c8ba120af59950f2e))
+* **deps:** update github/codeql-action action to v4.39.6 ([#463](https://github.com/chinmina/chinmina-bridge/issues/463)) ([82297a7](https://github.com/chinmina/chinmina-bridge/commit/82297a7ed6369be626e4306613fe6101739cf528))
+* **deps:** update go dependencies ([#462](https://github.com/chinmina/chinmina-bridge/issues/462)) ([9a4af37](https://github.com/chinmina/chinmina-bridge/commit/9a4af37f79b4cd78d81d2410cd4b2b600325bbff))
+* **deps:** update jdx/mise-action action to v5.6.0 ([#458](https://github.com/chinmina/chinmina-bridge/issues/458)) ([5f26e82](https://github.com/chinmina/chinmina-bridge/commit/5f26e82db38dece945390fc0b201c77737e2954c))
+* **deps:** update module github.com/auth0/go-jwt-middleware/v3 to v3.4.1 ([#460](https://github.com/chinmina/chinmina-bridge/issues/460)) ([0c7c60f](https://github.com/chinmina/chinmina-bridge/commit/0c7c60f78b103010184135dba2d4d837afa305ff))
+* **deps:** update module google.golang.org/grpc to v1.86.0 ([#466](https://github.com/chinmina/chinmina-bridge/issues/466)) ([3b867d9](https://github.com/chinmina/chinmina-bridge/commit/3b867d97f291337c69c127e59f2e07676eb8d815))
+
 ## [0.16.2](https://github.com/chinmina/chinmina-bridge/compare/v0.16.1...v0.16.2) (2026-12-12)
 
 
