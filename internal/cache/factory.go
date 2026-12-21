@@ -5,6 +5,9 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
+	"strconv"
+	"strings"
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -26,6 +29,9 @@ func NewFromConfig[T any](
 ) (TokenCache[T], error) {
 	switch cacheConfig.Type {
 	case "valkey":
+		if err := validateValkeyAddress(cacheConfig.Valkey.Address); err != nil {
+			return nil, err
+		}
 		slog.Info("initializing distributed cache",
 			"cache_type", "valkey",
 			"address", cacheConfig.Valkey.Address,
@@ -33,12 +39,11 @@ func NewFromConfig[T any](
 			"iam_enabled", cacheConfig.Valkey.IAMEnabled,
 		)
 
-		if cacheConfig.Valkey.Address == "" {
-			return nil, fmt.Errorf("valkey address is required when cache type is valkey")
-		}
-
 		valkeyOpts := valkey.ClientOption{
-			InitAddress: []string{cacheConfig.Valkey.Address},
+			InitAddress:      []string{cacheConfig.Valkey.Address},
+			Dialer:           net.Dialer{Timeout: valkeyTimeout},
+			ConnWriteTimeout: valkeyTimeout,
+			DisableRetry:     true,
 		}
 
 		if cacheConfig.Valkey.IAMEnabled {
@@ -67,11 +72,6 @@ func NewFromConfig[T any](
 			}
 		}
 
-		valkeyClient, err := valkey.NewClient(valkeyOpts)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create valkey client: %w", err)
-		}
-
 		// Initialize encryption strategy if enabled.
 		var strategy EncryptionStrategy
 		if cacheConfig.Encryption.Enabled {
@@ -85,7 +85,6 @@ func NewFromConfig[T any](
 				aead, err = encryption.NewRefreshableAEAD(ctx, cacheConfig.Encryption.KeysetURI, cacheConfig.Encryption.KMSEnvelopeKeyURI)
 			}
 			if err != nil {
-				valkeyClient.Close()
 				return nil, fmt.Errorf("initializing encryption: %w", err)
 			}
 			strategy = NewInstrumentedStrategy(NewTinkEncryptionStrategy(aead))
@@ -93,14 +92,10 @@ func NewFromConfig[T any](
 			slog.Info("cache encryption enabled with automatic keyset refresh")
 		}
 
-		distributed, err := NewDistributed[T](valkeyClient, ttl, strategy)
-		if err != nil {
-			if strategy != nil {
-				_ = strategy.Close()
-			}
-			valkeyClient.Close()
-			return nil, fmt.Errorf("failed to create distributed cache: %w", err)
-		}
+		client := &valkeyClient{dial: func() (valkey.Client, error) {
+			return valkey.NewClient(valkeyOpts)
+		}}
+		distributed := newDistributed[T](client, ttl, strategy)
 
 		instrumented := NewInstrumented(distributed, "distributed")
 		return instrumented, nil
@@ -119,4 +114,21 @@ func NewFromConfig[T any](
 	default:
 		return nil, fmt.Errorf("invalid cache type %q: must be either \"memory\" or \"valkey\"", cacheConfig.Type)
 	}
+}
+
+func validateValkeyAddress(address string) error {
+	if address == "" {
+		return fmt.Errorf("valkey address is required when cache type is valkey")
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid valkey address: %w", err)
+	}
+	if host == "" || strings.ContainsAny(host, " /\t\r\n") {
+		return fmt.Errorf("invalid valkey address: expected a host")
+	}
+	if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+		return fmt.Errorf("invalid valkey address: expected a port from 1 to 65535")
+	}
+	return nil
 }

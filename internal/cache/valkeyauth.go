@@ -43,7 +43,9 @@ func IAMCredentialsFn(cfg config.ValkeyConfig, awsCfg aws.Config) (func(valkey.A
 		// README notes context only controls credential retrieval timeout
 		// (signing is a local CPU op). context.Background() avoids capturing
 		// a startup context that could be cancelled.
-		token, err := gen.Token(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), valkeyTimeout)
+		defer cancel()
+		token, err := gen.Token(ctx)
 		if err != nil {
 			return valkey.AuthCredentials{}, fmt.Errorf("generating IAM auth token: %w", err)
 		}

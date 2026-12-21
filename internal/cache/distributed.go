@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/valkey-io/valkey-go"
@@ -14,23 +15,24 @@ import (
 // client-side caching.
 // The generic type T represents the token type being cached.
 type Distributed[T any] struct {
-	client   valkey.Client
-	ttl      time.Duration
-	strategy EncryptionStrategy
+	client    *valkeyClient
+	ttl       time.Duration
+	strategy  EncryptionStrategy
+	closeOnce sync.Once
 }
 
 // NewDistributed creates a new Valkey-backed cache with server-assisted client-side caching.
 // The ttl parameter specifies how long tokens remain valid in the cache.
 // The strategy parameter controls encryption of cached values; nil defaults to NoEncryptionStrategy.
-func NewDistributed[T any](valkeyClient valkey.Client, ttl time.Duration, strategy EncryptionStrategy) (*Distributed[T], error) {
+func NewDistributed[T any](client valkey.Client, ttl time.Duration, strategy EncryptionStrategy) (*Distributed[T], error) {
+	return newDistributed[T](&valkeyClient{client: client}, ttl, strategy), nil
+}
+
+func newDistributed[T any](client *valkeyClient, ttl time.Duration, strategy EncryptionStrategy) *Distributed[T] {
 	if strategy == nil {
 		strategy = &NoEncryptionStrategy{}
 	}
-	return &Distributed[T]{
-		client:   valkeyClient,
-		ttl:      ttl,
-		strategy: strategy,
-	}, nil
+	return &Distributed[T]{client: client, ttl: ttl, strategy: strategy}
 }
 
 // Get retrieves a token from the cache using server-assisted client-side caching.
@@ -42,13 +44,14 @@ func (d *Distributed[T]) Get(ctx context.Context, key string) (T, bool, error) {
 	var zero T
 
 	storageKey := d.strategy.StorageKey(key)
-
-	// Use DoCache for server-assisted client-side caching
-	// The .Cache() method enables client-side caching with server tracking
-	cmd := d.client.B().Get().Key(storageKey).Cache()
-	result := d.client.DoCache(ctx, cmd, d.ttl)
-
-	if err := result.Error(); err != nil {
+	result, err := d.client.execute(ctx, func(op context.Context, client valkey.Client, probe bool) valkey.ValkeyResult {
+		get := client.B().Get().Key(storageKey)
+		if probe {
+			return client.Do(op, get.Build())
+		}
+		return client.DoCache(op, get.Cache(), d.ttl)
+	})
+	if err != nil {
 		// Key not found is not an error in our semantics
 		if valkey.IsValkeyNil(err) {
 			return zero, false, nil
@@ -64,7 +67,7 @@ func (d *Distributed[T]) Get(ctx context.Context, key string) (T, bool, error) {
 	data, err := d.strategy.DecryptValue(ctx, val, key)
 	if err != nil {
 		// Best-effort invalidation of the corrupted entry.
-		_ = d.client.Do(ctx, d.client.B().Del().Key(storageKey).Build()).Error()
+		_ = d.Invalidate(ctx, key)
 
 		return zero, false, fmt.Errorf("cache decryption failure for key %q: %w", key, err)
 	}
@@ -80,6 +83,12 @@ func (d *Distributed[T]) Get(ctx context.Context, key string) (T, bool, error) {
 // Set stores a token in the cache with the configured TTL.
 // The token is JSON-serialized before storage.
 func (d *Distributed[T]) Set(ctx context.Context, key string, token T) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d.client.breaker.blocked() {
+		return errCircuitOpen
+	}
 	// Preserve nil collections across cache round trips, distinct from empty ones.
 	data, err := json.Marshal(token, json.FormatNilSliceAsNull(true), json.FormatNilMapAsNull(true))
 	if err != nil {
@@ -91,8 +100,11 @@ func (d *Distributed[T]) Set(ctx context.Context, key string, token T) error {
 		return fmt.Errorf("failed to encrypt token: %w", err)
 	}
 
-	cmd := d.client.B().Set().Key(d.strategy.StorageKey(key)).Value(value).ExSeconds(int64(d.ttl.Seconds())).Build()
-	if err := d.client.Do(ctx, cmd).Error(); err != nil {
+	_, err = d.client.execute(ctx, func(op context.Context, client valkey.Client, _ bool) valkey.ValkeyResult {
+		cmd := client.B().Set().Key(d.strategy.StorageKey(key)).Value(value).ExSeconds(int64(d.ttl.Seconds())).Build()
+		return client.Do(op, cmd)
+	})
+	if err != nil {
 		return fmt.Errorf("failed to set cached value: %w", err)
 	}
 	return nil
@@ -100,8 +112,10 @@ func (d *Distributed[T]) Set(ctx context.Context, key string, token T) error {
 
 // Invalidate removes a token from the cache.
 func (d *Distributed[T]) Invalidate(ctx context.Context, key string) error {
-	cmd := d.client.B().Del().Key(d.strategy.StorageKey(key)).Build()
-	if err := d.client.Do(ctx, cmd).Error(); err != nil {
+	_, err := d.client.execute(ctx, func(op context.Context, client valkey.Client, _ bool) valkey.ValkeyResult {
+		return client.Do(op, client.B().Del().Key(d.strategy.StorageKey(key)).Build())
+	})
+	if err != nil {
 		return fmt.Errorf("failed to invalidate cached value: %w", err)
 	}
 	return nil
@@ -109,9 +123,11 @@ func (d *Distributed[T]) Invalidate(ctx context.Context, key string) error {
 
 // Close releases resources associated with the cache client and encryption strategy.
 func (d *Distributed[T]) Close() error {
-	if err := d.strategy.Close(); err != nil {
-		slog.Warn("error closing encryption strategy", "error", err)
-	}
-	d.client.Close()
+	d.closeOnce.Do(func() {
+		d.client.close()
+		if err := d.strategy.Close(); err != nil {
+			slog.Warn("error closing encryption strategy", "error", err)
+		}
+	})
 	return nil
 }

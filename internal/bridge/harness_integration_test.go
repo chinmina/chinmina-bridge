@@ -172,10 +172,11 @@ func NewAPITestHarness(t *testing.T, options ...APITestHarnessOption) *APITestHa
 	}
 
 	if cfg.Cache.Type == "valkey" {
-		cacheCfg := testhelpers.RunValkeyContainer(t)
-		cfg.Cache = cacheCfg
-		harness.valkeyAddr = cacheCfg.Valkey.Address
-		harness.valkeyPassword = cacheCfg.Valkey.Password
+		if cfg.Cache.Valkey.Address == "" {
+			cfg.Cache = testhelpers.RunValkeyContainer(t)
+		}
+		harness.valkeyAddr = cfg.Cache.Valkey.Address
+		harness.valkeyPassword = cfg.Cache.Valkey.Password
 	}
 
 	// Mirrors the production construction sequence, minus the transport
