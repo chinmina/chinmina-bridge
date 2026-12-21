@@ -44,7 +44,7 @@ jobs:
 
       # mise.toml is the only source of tool versions. Its cache is saved from
       # main pushes only, since a PR's cache is visible to that PR alone.
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install_args: go just
           cache_save: ${{ github.event_name == 'push' }}
@@ -72,7 +72,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install_args: go golangci-lint
           cache_save: ${{ github.event_name == 'push' }}
