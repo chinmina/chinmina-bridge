@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"time"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -37,8 +38,15 @@ func NewFromConfig[T any](
 			return nil, fmt.Errorf("valkey address is required when cache type is valkey")
 		}
 
+		if _, _, err := net.SplitHostPort(cacheConfig.Valkey.Address); err != nil {
+			return nil, fmt.Errorf("invalid valkey address: %w", err)
+		}
+
 		valkeyOpts := valkey.ClientOption{
-			InitAddress: []string{cacheConfig.Valkey.Address},
+			InitAddress:      []string{cacheConfig.Valkey.Address},
+			Dialer:           net.Dialer{Timeout: valkeyTimeout},
+			ConnWriteTimeout: valkeyTimeout,
+			DisableRetry:     true,
 		}
 
 		if cacheConfig.Valkey.IAMEnabled {
@@ -67,11 +75,6 @@ func NewFromConfig[T any](
 			}
 		}
 
-		valkeyClient, err := valkey.NewClient(valkeyOpts)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create valkey client: %w", err)
-		}
-
 		// Initialize encryption strategy if enabled.
 		var strategy EncryptionStrategy
 		if cacheConfig.Encryption.Enabled {
@@ -85,7 +88,6 @@ func NewFromConfig[T any](
 				aead, err = encryption.NewRefreshableAEAD(ctx, cacheConfig.Encryption.KeysetURI, cacheConfig.Encryption.KMSEnvelopeKeyURI)
 			}
 			if err != nil {
-				valkeyClient.Close()
 				return nil, fmt.Errorf("initializing encryption: %w", err)
 			}
 			strategy = NewInstrumentedStrategy(NewTinkEncryptionStrategy(aead))
@@ -93,14 +95,14 @@ func NewFromConfig[T any](
 			slog.Info("cache encryption enabled with automatic keyset refresh")
 		}
 
-		distributed, err := NewDistributed[T](valkeyClient, ttl, strategy)
+		distributed, err := NewDistributed[T](nil, ttl, strategy)
 		if err != nil {
 			if strategy != nil {
 				_ = strategy.Close()
 			}
-			valkeyClient.Close()
 			return nil, fmt.Errorf("failed to create distributed cache: %w", err)
 		}
+		distributed.options = valkeyOpts
 
 		instrumented := NewInstrumented(distributed, "distributed")
 		return instrumented, nil

@@ -54,14 +54,16 @@ func TestIntegrationNewFromConfig_ValkeyWithTLS(t *testing.T) {
 	// Enable TLS config (though container doesn't use it)
 	cacheConfig.Valkey.TLS = true
 
-	_, err := NewFromConfig[testToken](
+	store, err := NewFromConfig[testToken](
 		ctx,
 		cacheConfig,
 		1*time.Minute,
 		100,
 	)
 
-	// This will fail because the container doesn't have TLS enabled,
-	// but it proves the TLS configuration code path is exercised
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	_, found, err := store.Get(t.Context(), "key")
 	require.Error(t, err)
+	assert.False(t, found)
 }
