@@ -3,9 +3,11 @@ package cache
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/valkey-io/valkey-go"
@@ -13,10 +15,13 @@ import (
 
 const valkeyTimeout = 200 * time.Millisecond
 
+var errCircuitOpen = errors.New("valkey circuit open")
+
 // Distributed implements TokenCache using Valkey with server-assisted
 // client-side caching.
 // The generic type T represents the token type being cached.
 type Distributed[T any] struct {
+	retryAt  atomic.Pointer[time.Time]
 	mu       sync.Mutex
 	options  valkey.ClientOption
 	client   valkey.Client
@@ -99,6 +104,41 @@ func (d *Distributed[T]) publish(attempt *connectionAttempt, client valkey.Clien
 	return true
 }
 
+func (d *Distributed[T]) execute(ctx context.Context, command func(context.Context, valkey.Client) valkey.ValkeyResult) (valkey.ValkeyResult, error) {
+	if err := ctx.Err(); err != nil {
+		return valkey.ValkeyResult{}, err
+	}
+	state := d.retryAt.Load()
+	if state != nil {
+		probe := new(time.Time)
+		if state.IsZero() || time.Now().Before(*state) || !d.retryAt.CompareAndSwap(state, probe) {
+			return valkey.ValkeyResult{}, errCircuitOpen
+		}
+		state = probe
+		slog.Info("valkey circuit transition", "state", "half_open")
+	}
+
+	op, cancel := context.WithTimeout(ctx, valkeyTimeout)
+	defer cancel()
+	var result valkey.ValkeyResult
+	client, err := d.connection(op)
+	if err == nil {
+		result = command(op, client)
+		err = result.Error()
+	}
+	if err == nil || valkey.IsValkeyNil(err) {
+		if state != nil && d.retryAt.CompareAndSwap(state, nil) {
+			slog.Info("valkey circuit transition", "state", "closed")
+		}
+	} else if ctx.Err() == nil || state != nil {
+		next := time.Now().Add(time.Second)
+		if d.retryAt.CompareAndSwap(state, &next) {
+			slog.Warn("valkey circuit transition", "state", "open")
+		}
+	}
+	return result, err
+}
+
 // Get retrieves a token from the cache using server-assisted client-side caching.
 // Returns the token, whether it was found, and any error.
 // Decryption failures are returned as errors (the Instrumented wrapper records
@@ -107,20 +147,11 @@ func (d *Distributed[T]) publish(attempt *connectionAttempt, client valkey.Clien
 func (d *Distributed[T]) Get(ctx context.Context, key string) (T, bool, error) {
 	var zero T
 
-	ctx, cancel := context.WithTimeout(ctx, valkeyTimeout)
-	defer cancel()
-	client, err := d.connection(ctx)
-	if err != nil {
-		return zero, false, err
-	}
 	storageKey := d.strategy.StorageKey(key)
-
-	// Use DoCache for server-assisted client-side caching
-	// The .Cache() method enables client-side caching with server tracking
-	cmd := client.B().Get().Key(storageKey).Cache()
-	result := client.DoCache(ctx, cmd, d.ttl)
-
-	if err := result.Error(); err != nil {
+	result, err := d.execute(ctx, func(op context.Context, client valkey.Client) valkey.ValkeyResult {
+		return client.DoCache(op, client.B().Get().Key(storageKey).Cache(), d.ttl)
+	})
+	if err != nil {
 		// Key not found is not an error in our semantics
 		if valkey.IsValkeyNil(err) {
 			return zero, false, nil
@@ -136,7 +167,7 @@ func (d *Distributed[T]) Get(ctx context.Context, key string) (T, bool, error) {
 	data, err := d.strategy.DecryptValue(ctx, val, key)
 	if err != nil {
 		// Best-effort invalidation of the corrupted entry.
-		_ = client.Do(ctx, client.B().Del().Key(storageKey).Build()).Error()
+		_ = d.Invalidate(ctx, key)
 
 		return zero, false, fmt.Errorf("cache decryption failure for key %q: %w", key, err)
 	}
@@ -163,14 +194,11 @@ func (d *Distributed[T]) Set(ctx context.Context, key string, token T) error {
 		return fmt.Errorf("failed to encrypt token: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, valkeyTimeout)
-	defer cancel()
-	client, err := d.connection(ctx)
+	_, err = d.execute(ctx, func(op context.Context, client valkey.Client) valkey.ValkeyResult {
+		cmd := client.B().Set().Key(d.strategy.StorageKey(key)).Value(value).ExSeconds(int64(d.ttl.Seconds())).Build()
+		return client.Do(op, cmd)
+	})
 	if err != nil {
-		return err
-	}
-	cmd := client.B().Set().Key(d.strategy.StorageKey(key)).Value(value).ExSeconds(int64(d.ttl.Seconds())).Build()
-	if err := client.Do(ctx, cmd).Error(); err != nil {
 		return fmt.Errorf("failed to set cached value: %w", err)
 	}
 	return nil
@@ -178,14 +206,10 @@ func (d *Distributed[T]) Set(ctx context.Context, key string, token T) error {
 
 // Invalidate removes a token from the cache.
 func (d *Distributed[T]) Invalidate(ctx context.Context, key string) error {
-	ctx, cancel := context.WithTimeout(ctx, valkeyTimeout)
-	defer cancel()
-	client, err := d.connection(ctx)
+	_, err := d.execute(ctx, func(op context.Context, client valkey.Client) valkey.ValkeyResult {
+		return client.Do(op, client.B().Del().Key(d.strategy.StorageKey(key)).Build())
+	})
 	if err != nil {
-		return err
-	}
-	cmd := client.B().Del().Key(d.strategy.StorageKey(key)).Build()
-	if err := client.Do(ctx, cmd).Error(); err != nil {
 		return fmt.Errorf("failed to invalidate cached value: %w", err)
 	}
 	return nil
