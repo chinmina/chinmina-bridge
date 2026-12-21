@@ -1,7 +1,10 @@
 package cache
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -49,6 +52,26 @@ func testAWSConfig() aws.Config {
 		Region:      "us-east-1",
 		Credentials: credentials.NewStaticCredentialsProvider("AKID", "SECRET", ""),
 	}
+}
+
+func TestIAMCredentialsTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testAWSConfig()
+		cfg.Credentials = aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {
+			select {
+			case <-ctx.Done():
+				return aws.Credentials{}, ctx.Err()
+			case <-time.After(time.Second):
+				return aws.Credentials{}, context.Canceled
+			}
+		})
+		credentialsFn, err := IAMCredentialsFn(config.ValkeyConfig{Username: "iam-user", IAMCacheName: "my-cluster"}, cfg)
+		require.NoError(t, err)
+		start := time.Now()
+		_, err = credentialsFn(valkey.AuthCredentialsContext{})
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, valkeyTimeout, time.Since(start))
+	})
 }
 
 func TestIAMCredentialsFn(t *testing.T) {
